@@ -19,6 +19,34 @@
 // --- NEW for WiFi setup ---
 #include <Preferences.h>  // built into the ESP32 core
 
+// --- NEW for the alarm (sound on the SPEAK jack) ---
+// Library Manager: "ESP8266Audio" by Earle F. Philhower, III
+#include "AudioFileSourceSD.h"
+#include "AudioGeneratorWAV.h"
+#include "AudioGeneratorMP3.h"
+#include "AudioOutput.h"
+#include "driver/dac_continuous.h"   // ESP32 built-in DAC (ESP-IDF 5, core 3.x)
+
+// TF card is shared by the picture viewer (main loop) and the audio
+// player (its own task), so card access is protected by this lock.
+SemaphoreHandle_t sdMutex = nullptr;
+
+static inline void sdLock()
+{
+    if (sdMutex)
+        xSemaphoreTake(sdMutex, portMAX_DELAY);
+}
+
+static inline void sdUnlock()
+{
+    if (sdMutex)
+        xSemaphoreGive(sdMutex);
+}
+
+// alarm state used by the touch handler and Auto Dim (declared early)
+volatile bool alarmInputReceived = false;   // any touch since the alarm started
+bool alarmRinging = false;                  // Wake Up! screen is showing
+
 
 // =====================================================
 // WIFI
@@ -215,7 +243,7 @@ void applyTimeZone(long offsetSec)
 // Weather source: Open-Meteo (https://open-meteo.com) - free for
 // non-commercial use, no API key. Data licensed CC BY 4.0.
 #define OM_FORECAST_HOST  "http://api.open-meteo.com"
-#define OM_GEOCODE_HOST   "https://geocoding-api.open-meteo.com"   // only used when a city is saved
+#define OM_GEOCODE_HOST   "http://geocoding-api.open-meteo.com"    // plain HTTP first; HTTPS fallback below
 
 // Defaults - used until a city is saved from the City screen
 const char* DEFAULT_CITY     = "Belton";
@@ -442,6 +470,9 @@ lv_obj_t *colorScreen;
 lv_obj_t *windScreen = nullptr;
 lv_obj_t *forecastScreen = nullptr;
 lv_obj_t *savedScreen = nullptr;        // Saved Cities
+lv_obj_t *alarmScreen = nullptr;        // Set Alarm
+lv_obj_t *soundsScreen = nullptr;       // Sounds
+lv_obj_t *wakeScreen = nullptr;         // Wake Up!
 
 
 // =====================================================
@@ -459,7 +490,10 @@ enum ScreenID
     SCREEN_COLORS,
     SCREEN_WIND,
     SCREEN_FORECAST,
-    SCREEN_SAVEDCITIES
+    SCREEN_SAVEDCITIES,
+    SCREEN_ALARM,
+    SCREEN_SOUNDS,
+    SCREEN_WAKEUP
 };
 
 ScreenID currentScreen = SCREEN_HOME;
@@ -480,6 +514,7 @@ lv_obj_t *sunsetLabel = nullptr;
 
 lv_obj_t *weatherIcon = nullptr;
 lv_obj_t *weatherCredit = nullptr;      // sliding Open-Meteo credit
+lv_obj_t *alarmIndicator = nullptr;     // bell + alarm time, bottom-left (tap = Set Alarm)
 
 // =====================================================
 // PICTURES OBJECTS
@@ -565,6 +600,10 @@ void goToWeatherColors();
 void goToWind();
 void goToForecast();
 void goToSavedCities();
+void goToSetAlarm();
+void goToSounds();
+void goBackToSetAlarm();
+void leaveSetAlarm();
 void addCityToHistory();
 void weatherIconClicked(lv_event_t *e);
 void applyForecastColors();
@@ -617,6 +656,8 @@ void my_touch_read(
 
     if (touch.isTouched)
     {
+        alarmInputReceived = true;          // stops the Wake Up! brightness throb
+
         data->state =
             LV_INDEV_STATE_PRESSED;
 
@@ -703,7 +744,16 @@ bool isJpegName(String name)
            name.endsWith(".jpeg");
 }
 
+void scanPicturesUnlocked();
+
 void scanPictures()
+{
+    sdLock();
+    scanPicturesUnlocked();
+    sdUnlock();
+}
+
+void scanPicturesUnlocked()
 {
     pictureFiles.clear();
 
@@ -761,7 +811,16 @@ void drawPictureMessage(const char *msg)
     gfx->print(msg);
 }
 
+void showPictureUnlocked(int index);
+
 void showPicture(int index)
+{
+    sdLock();                   // don't read the card while audio is
+    showPictureUnlocked(index);
+    sdUnlock();
+}
+
+void showPictureUnlocked(int index)
 {
     if (pictureFiles.empty())
         return;
@@ -947,10 +1006,6 @@ void goToPictures()
 // BUTTON EVENTS
 // =====================================================
 
-void homeEvent(lv_event_t *e)
-{
-    goToHome();
-}
 
 void weatherEvent(lv_event_t *e)
 {
@@ -1036,6 +1091,20 @@ void gestureEvent(lv_event_t *e)
 
             break;
 
+        case SCREEN_ALARM:
+
+            if(dir == LV_DIR_RIGHT)
+                leaveSetAlarm();
+
+            break;
+
+        case SCREEN_SOUNDS:
+
+            if(dir == LV_DIR_RIGHT)
+                goBackToSetAlarm();
+
+            break;
+
         case SCREEN_CITY:
 
             if(dir == LV_DIR_RIGHT)
@@ -1068,100 +1137,6 @@ void gestureEvent(lv_event_t *e)
     }
 }
 
-// =====================================================
-// PAGE DOTS
-// =====================================================
-
-void createPageDots(lv_obj_t *parent)
-{
-    lv_obj_t *home =
-        lv_button_create(parent);
-
-    lv_obj_t *weather =
-        lv_button_create(parent);
-
-    lv_obj_t *settings =
-        lv_button_create(parent);
-
-    lv_obj_set_size(home,20,20);
-    lv_obj_set_size(weather,20,20);
-    lv_obj_set_size(settings,20,20);
-
-    // Bigger invisible touch area: each dot now responds 12 px beyond
-    // its edge (44 x 44 total). Dots are 45 px apart so the areas
-    // don't overlap.
-    lv_obj_set_ext_click_area(home, 12);
-    lv_obj_set_ext_click_area(weather, 12);
-    lv_obj_set_ext_click_area(settings, 12);
-
-    lv_obj_align(
-        home,
-        LV_ALIGN_BOTTOM_MID,
-        -45,
-        -8);
-
-    lv_obj_align(
-        weather,
-        LV_ALIGN_BOTTOM_MID,
-        0,
-        -8);
-
-    lv_obj_align(
-        settings,
-        LV_ALIGN_BOTTOM_MID,
-        45,
-        -8);
-
-    lv_obj_add_event_cb(
-        home,
-        homeEvent,
-        LV_EVENT_CLICKED,
-        NULL);
-
-    lv_obj_add_event_cb(
-        weather,
-        weatherEvent,
-        LV_EVENT_CLICKED,
-        NULL);
-
-    lv_obj_add_event_cb(
-        settings,
-        settingsEvent,
-        LV_EVENT_CLICKED,
-        NULL);
-
-    lv_obj_t *d1 =
-        lv_obj_create(home);
-
-    lv_obj_t *d2 =
-        lv_obj_create(weather);
-
-    lv_obj_t *d3 =
-        lv_obj_create(settings);
-
-    lv_obj_set_size(d1,12,12);
-    lv_obj_set_size(d2,12,12);
-    lv_obj_set_size(d3,12,12);
-
-    lv_obj_set_style_radius(
-        d1,
-        LV_RADIUS_CIRCLE,
-        0);
-
-    lv_obj_set_style_radius(
-        d2,
-        LV_RADIUS_CIRCLE,
-        0);
-
-    lv_obj_set_style_radius(
-        d3,
-        LV_RADIUS_CIRCLE,
-        0);
-
-    lv_obj_center(d1);
-    lv_obj_center(d2);
-    lv_obj_center(d3);
-}
 
 // =====================================================
 // HOME SCREEN
@@ -1207,13 +1182,13 @@ void createHomeScreen()
     lv_obj_set_size(
         btn,
         180,
-        60);
+        56);        // 4 buttons now: 56 px tall, 72 px apart
 
     lv_obj_align(
         btn,
         LV_ALIGN_CENTER,
         0,
-        -100);
+        -108);
 
     lv_obj_add_event_cb(
         btn,
@@ -1236,13 +1211,13 @@ void createHomeScreen()
     lv_obj_set_size(
         btn2,
         180,
-        60);
+        56);        // 4 buttons now: 56 px tall, 72 px apart
 
     lv_obj_align(
         btn2,
         LV_ALIGN_CENTER,
         0,
-        0);
+        -36);
 
     // CHANGED: was weatherEvent
     lv_obj_add_event_cb(
@@ -1270,13 +1245,13 @@ void createHomeScreen()
     lv_obj_set_size(
         btn3,
         180,
-        60);
+        56);        // 4 buttons now: 56 px tall, 72 px apart
 
     lv_obj_align(
         btn3,
         LV_ALIGN_CENTER,
         0,
-        100);
+        36);
 
     lv_obj_add_event_cb(
         btn3,
@@ -1292,6 +1267,39 @@ void createHomeScreen()
         "Settings");
 
     lv_obj_center(label3);
+
+    // -----------------------------------
+    // SET ALARM BUTTON (4th)
+    // -----------------------------------
+
+    lv_obj_t *btn4 =
+        lv_button_create(homeScreen);
+
+    lv_obj_set_size(
+        btn4,
+        180,
+        56);
+
+    lv_obj_align(
+        btn4,
+        LV_ALIGN_CENTER,
+        0,
+        108);
+
+    lv_obj_add_event_cb(
+        btn4,
+        [](lv_event_t *e) { goToSetAlarm(); },
+        LV_EVENT_CLICKED,
+        NULL);
+
+    lv_obj_t *label4 =
+        lv_label_create(btn4);
+
+    lv_label_set_text(
+        label4,
+        LV_SYMBOL_BELL "  Set Alarm");
+
+    lv_obj_center(label4);
 
     // -----------------------------------
     // COUNTDOWN (shown for 10 s after WiFi connects)
@@ -1314,13 +1322,12 @@ void createHomeScreen()
         countdown,
         LV_ALIGN_TOP_MID,
         0,
-        390);       // between the Settings button and the page dots
+        390);       // below the last Dashboard button
 
     lv_obj_add_flag(countdown, LV_OBJ_FLAG_HIDDEN);
 
     countdownLabelPtr = countdown;
 
-    createPageDots(homeScreen);
 }
     // -----------------------------------
     // WEATHER DOWNLOAD FUNCTION
@@ -1423,15 +1430,38 @@ int geocodeCity(const String &city, const String &state, const String &country)
     Serial.println(url);
 
     HTTPClient http;
+
+    // HTTP/1.0 = no "chunked" replies, so the answer can be read as one
+    // plain stream (getString() came back empty here -> "EmptyInput")
+    http.useHTTP10(true);
     http.begin(url);
     http.setConnectTimeout(3000);
-    http.setTimeout(4000);
+    http.setTimeout(5000);
 
     int code = http.GET();
 
+    // plain HTTP refused / redirected -> try again over HTTPS
     if (code != HTTP_CODE_OK)
     {
-        Serial.printf("Geocode HTTP Error: %d\n", code);
+        Serial.printf("Geocode HTTP %d, retrying over HTTPS\n", code);
+        http.end();
+
+        url.replace("http://", "https://");
+
+        http.useHTTP10(true);
+        http.begin(url);
+        http.setConnectTimeout(3000);
+        http.setTimeout(5000);
+
+        code = http.GET();
+    }
+
+    if (code != HTTP_CODE_OK)
+    {
+        Serial.printf("Geocode HTTP Error: %d  (free heap %u, largest block %u)\n",
+                      code,
+                      (unsigned)ESP.getFreeHeap(),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         http.end();
         return -1;
     }
@@ -1444,16 +1474,21 @@ int geocodeCity(const String &city, const String &state, const String &country)
     filter["results"][0]["admin1"] = true;
     filter["results"][0]["country_code"] = true;
 
+    // read the reply straight from the connection as it arrives
+    // (no big buffer needed; only the filtered fields are kept)
     JsonDocument doc;
     DeserializationError err =
-        deserializeJson(doc, http.getString(),
+        deserializeJson(doc, http.getStream(),
                         DeserializationOption::Filter(filter));
 
     http.end();
 
     if (err)
     {
-        Serial.printf("Geocode JSON Error: %s\n", err.c_str());
+        Serial.printf("Geocode JSON Error: %s  (free heap %u, largest block %u)\n",
+                      err.c_str(),
+                      (unsigned)ESP.getFreeHeap(),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         return -1;
     }
 
@@ -2297,7 +2332,25 @@ void createWeatherScreen()
     // Open-Meteo credit, scrolling between the sunset line and the dots
     weatherCredit = addCreditTicker(weatherScreen, 430, weatherTextColor);
 
-    createPageDots(weatherScreen);
+    // alarm on/off indicator, bottom-left corner
+    alarmIndicator = lv_label_create(weatherScreen);
+    lv_obj_set_style_text_font(alarmIndicator, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(alarmIndicator, lv_color_hex(weatherTextColor), 0);
+    lv_label_set_text(alarmIndicator, "");
+    lv_label_set_recolor(alarmIndicator, true);     // allows the red bell when off
+    lv_obj_align(alarmIndicator, LV_ALIGN_BOTTOM_LEFT, 8, -12);
+
+    // NEW: tap it to open Set Alarm (underlined like the city link)
+    lv_obj_set_style_text_decor(alarmIndicator, LV_TEXT_DECOR_UNDERLINE, 0);
+    lv_obj_add_flag(alarmIndicator, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(alarmIndicator, 10);
+
+    lv_obj_add_event_cb(
+        alarmIndicator,
+        [](lv_event_t *e) { goToSetAlarm(); },
+        LV_EVENT_CLICKED,
+        NULL);
+
 }
 // =====================================================
 // SETTINGS SCREEN
@@ -2671,7 +2724,6 @@ void createSettingsScreen()
         LV_EVENT_RELEASED,
         NULL);
 
-    createPageDots(settingsScreen);
 }
 
 // =====================================================
@@ -3973,7 +4025,7 @@ void applyWeatherColors()
     {
         timeLabel, dateLabel, cityNameLabel, tempLabel,
         feelsLikeLabel, humidityLabel, sunriseLabel, sunsetLabel,
-        weatherCredit
+        weatherCredit, alarmIndicator
     };
 
     for (lv_obj_t *l : labels)
@@ -4418,6 +4470,9 @@ void updateSliderLock()
 // called from loop(): switch brightness when the sun rises or sets
 void checkAutoDim()
 {
+    if (alarmRinging)
+        return;                 // the Wake Up! throb owns the backlight
+
     if (!autoDimEnabled)
         return;
 
@@ -5708,11 +5763,1236 @@ void goToSavedCities()
 }
 
 // =====================================================
+// AUDIO PLAYER (SPEAK jack)
+// =====================================================
+// The SPEAK jack is driven by an on-board amplifier fed from GPIO26,
+// which is the ESP32's DAC channel 2. ESP8266Audio decodes WAV / MP3
+// from the TF card; the small output class below streams the decoded
+// samples to that DAC with DMA. Playback runs in its own task on core 0.
+
+#define SPEAKER_DAC_MASK  DAC_CHANNEL_MASK_CH1   // DAC channel 2 = GPIO26
+#define VOLUME_MIN        10                     // %, so the alarm is never silent
+#define VOLUME_DEFAULT    70                     // %
+
+// 100% volume = gain 1.0 (full DAC swing). Set from the Sounds screen slider.
+volatile float audioGain = VOLUME_DEFAULT / 100.0f;
+#define SOUND_DIR         "/"                    // folder scanned for .wav / .mp3
+
+class AudioOutputSpeakerDAC : public AudioOutput
+{
+public:
+    AudioOutputSpeakerDAC() {}
+
+    bool SetRate(int hz) override
+    {
+        if (hz <= 0)
+            return false;
+
+        if (hz == (int)hertz && handle)
+            return true;
+
+        hertz = hz;
+
+        if (handle)             // rate changed while running: restart the DAC
+        {
+            flush();
+            closeDac();
+            openDac();
+        }
+
+        return true;
+    }
+
+    bool begin() override
+    {
+        return handle ? true : openDac();
+    }
+
+    // Called once per decoded sample. Returning false when the buffer has
+    // just been sent hands control back to the audio task every 256
+    // samples, so Stop / Cancel take effect immediately.
+    bool ConsumeSample(int16_t sample[2]) override
+    {
+        if (!handle && !openDac())
+            return false;
+
+        if (count >= sizeof(buf))
+        {
+            flush();
+            return false;       // generator retries this same sample next time
+        }
+
+        int32_t m = (channels == 2)
+                        ? (((int32_t)sample[0] + sample[1]) / 2)
+                        : sample[0];
+
+        m = Amplify((int16_t)m);
+
+        buf[count++] = (uint8_t)((m >> 8) + 128);   // 16-bit signed -> 8-bit DAC
+        return true;
+    }
+
+    bool stop() override
+    {
+        flush();
+        closeDac();
+        return true;
+    }
+
+    void flush()
+    {
+        if (handle && count)
+        {
+            size_t loaded = 0;
+            dac_continuous_write(handle, buf, count, &loaded, -1);
+        }
+
+        count = 0;
+    }
+
+private:
+    dac_continuous_handle_t handle = nullptr;
+    uint8_t buf[256];
+    size_t count = 0;
+
+    bool openDac()
+    {
+        dac_continuous_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+
+        cfg.chan_mask = SPEAKER_DAC_MASK;
+        cfg.desc_num  = 4;
+        cfg.buf_size  = 1024;
+        cfg.freq_hz   = (uint32_t)((int)hertz > 0 ? (int)hertz : 22050);
+        cfg.offset    = 0;
+        cfg.clk_src   = DAC_DIGI_CLK_SRC_APLL;      // allows 8 - 48 kHz files
+        cfg.chan_mode = DAC_CHANNEL_MODE_SIMUL;
+
+        if (dac_continuous_new_channels(&cfg, &handle) != ESP_OK)
+        {
+            handle = nullptr;
+            Serial.println("Audio: DAC start failed");
+            return false;
+        }
+
+        if (dac_continuous_enable(handle) != ESP_OK)
+        {
+            dac_continuous_del_channels(handle);
+            handle = nullptr;
+            return false;
+        }
+
+        return true;
+    }
+
+    void closeDac()
+    {
+        if (!handle)
+            return;
+
+        dac_continuous_disable(handle);
+        dac_continuous_del_channels(handle);
+        handle = nullptr;
+    }
+};
+
+// ---- requests from the UI to the audio task ----
+enum { AUDIO_NONE = 0, AUDIO_PLAY, AUDIO_STOP };
+
+static portMUX_TYPE audioMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile int audioCmd = AUDIO_NONE;
+static char audioReqPath[96];
+static volatile bool audioReqLoop = false;
+
+// play a file ("" = built-in beep); loopIt = repeat until audioStop()
+void audioPlay(const String &path, bool loopIt)
+{
+    portENTER_CRITICAL(&audioMux);
+    strlcpy(audioReqPath, path.c_str(), sizeof(audioReqPath));
+    audioReqLoop = loopIt;
+    audioCmd = AUDIO_PLAY;
+    portEXIT_CRITICAL(&audioMux);
+}
+
+void audioStop()
+{
+    portENTER_CRITICAL(&audioMux);
+    audioCmd = AUDIO_STOP;
+    portEXIT_CRITICAL(&audioMux);
+}
+
+// ---- audio task internals (only touched by the task) ----
+static AudioOutputSpeakerDAC *audioOut = nullptr;
+static AudioGenerator *audioGen = nullptr;
+static AudioFileSourceSD *audioSrc = nullptr;
+static char audioCurPath[96];
+static bool audioCurLoop = false;
+static bool audioBeep = false;
+static unsigned long audioBeepEnd = 0;      // 0 = beep until stopped
+static uint32_t beepPhase = 0;
+
+static void audioCloseFile()
+{
+    if (audioGen)
+    {
+        if (audioGen->isRunning())
+            audioGen->stop();
+
+        delete audioGen;
+        audioGen = nullptr;
+    }
+
+    if (audioSrc)
+    {
+        sdLock();
+        audioSrc->close();
+        sdUnlock();
+
+        delete audioSrc;
+        audioSrc = nullptr;
+    }
+}
+
+static bool audioOpenFile(const char *path)
+{
+    if (!sdReady || !path[0])
+        return false;
+
+    String lower = path;
+    lower.toLowerCase();
+
+    sdLock();
+
+    audioSrc = new AudioFileSourceSD(path);
+    bool ok = audioSrc && audioSrc->isOpen();
+
+    if (ok)
+    {
+        if (lower.endsWith(".mp3"))
+            audioGen = new AudioGeneratorMP3();
+        else
+            audioGen = new AudioGeneratorWAV();
+
+        ok = audioGen && audioGen->begin(audioSrc, audioOut);
+    }
+
+    sdUnlock();
+
+    if (!ok)
+    {
+        Serial.printf("Audio: can't play %s\n", path);
+        audioCloseFile();
+    }
+
+    return ok;
+}
+
+// built-in alarm beep: 1.6 kHz tone, 0.4 s on / 0.3 s off
+static void audioBeepChunk()
+{
+    const int RATE = 16000;
+
+    audioOut->SetChannels(1);
+    audioOut->SetRate(RATE);
+    audioOut->begin();
+
+    for (int i = 0; i < 256; i++)
+    {
+        uint32_t pos = beepPhase % (RATE * 7 / 10);
+        int16_t v = 0;
+
+        if (pos < (uint32_t)(RATE * 4 / 10))
+            v = ((beepPhase / 5) & 1) ? 12000 : -12000;     // 5 samples per half-wave
+
+        int16_t smp[2] = { v, v };
+
+        while (!audioOut->ConsumeSample(smp)) { }           // false = just flushed
+
+        beepPhase++;
+    }
+}
+
+void audioTask(void *arg)
+{
+    audioOut = new AudioOutputSpeakerDAC();
+
+    float curGain = audioGain;
+    audioOut->SetGain(curGain);
+
+    for (;;)
+    {
+        // volume slider moved? (takes effect immediately, even mid-sound)
+        if (audioGain != curGain)
+        {
+            curGain = audioGain;
+            audioOut->SetGain(curGain);
+        }
+
+        int cmd;
+        char path[96] = "";
+        bool loopIt = false;
+
+        portENTER_CRITICAL(&audioMux);
+        cmd = audioCmd;
+        audioCmd = AUDIO_NONE;
+
+        if (cmd == AUDIO_PLAY)
+        {
+            memcpy(path, audioReqPath, sizeof(path));
+            loopIt = audioReqLoop;
+        }
+        portEXIT_CRITICAL(&audioMux);
+
+        if (cmd != AUDIO_NONE)          // any new request stops what's playing
+        {
+            audioCloseFile();
+            audioBeep = false;
+            audioOut->stop();
+        }
+
+        if (cmd == AUDIO_PLAY)
+        {
+            strlcpy(audioCurPath, path, sizeof(audioCurPath));
+            audioCurLoop = loopIt;
+
+            if (!audioOpenFile(audioCurPath))
+            {
+                // no file chosen / unreadable: use the built-in beep
+                // (2 s as a preview, or until stopped for the alarm)
+                audioBeep = true;
+                beepPhase = 0;
+                audioBeepEnd = audioCurLoop ? 0 : millis() + 2100;
+            }
+        }
+
+        if (audioGen && audioGen->isRunning())
+        {
+            sdLock();
+            bool more = audioGen->loop();
+            sdUnlock();
+
+            if (!more)                  // reached the end of the file
+            {
+                audioCloseFile();
+
+                if (audioCurLoop)
+                {
+                    if (!audioOpenFile(audioCurPath))   // play it again
+                    {
+                        audioBeep = true;
+                        audioBeepEnd = 0;
+                    }
+                }
+                else
+                {
+                    audioOut->stop();
+                }
+            }
+        }
+        else if (audioBeep)
+        {
+            if (audioBeepEnd && (long)(millis() - audioBeepEnd) >= 0)
+            {
+                audioBeep = false;
+                audioOut->stop();
+            }
+            else
+            {
+                audioBeepChunk();
+            }
+        }
+        else
+        {
+            vTaskDelay(pdMS_TO_TICKS(10));      // idle
+        }
+    }
+}
+
+// ---- sound files on the TF card (.wav / .mp3 only) ----
+std::vector<String> soundFiles;
+
+bool isSoundName(String name)
+{
+    if (name.startsWith("."))           // hidden / macOS "._" files
+        return false;
+
+    name.toLowerCase();
+
+    return name.endsWith(".wav") ||
+           name.endsWith(".mp3");
+}
+
+void scanSounds()
+{
+    soundFiles.clear();
+
+    if (!sdReady)
+        return;
+
+    sdLock();
+
+    File dir = SD.open(SOUND_DIR);
+
+    if (dir && dir.isDirectory())
+    {
+        String base = String(SOUND_DIR);
+        if (!base.endsWith("/"))
+            base += "/";
+
+        File f = dir.openNextFile();
+
+        while (f)
+        {
+            if (!f.isDirectory())
+            {
+                String name = f.name();
+
+                int slash = name.lastIndexOf('/');
+                if (slash >= 0)
+                    name = name.substring(slash + 1);
+
+                if (isSoundName(name))
+                    soundFiles.push_back(base + name);
+            }
+
+            f.close();
+            f = dir.openNextFile();
+        }
+
+        dir.close();
+    }
+
+    sdUnlock();
+
+    std::sort(soundFiles.begin(), soundFiles.end());
+
+    Serial.printf("Sounds: found %d file(s)\n", (int)soundFiles.size());
+}
+
+// =====================================================
+// ALARM SETTINGS + LOGIC
+// =====================================================
+
+bool   alarmEnabled  = false;
+int    alarmHour     = 7;       // 0-23
+int    alarmMinute   = 0;
+int    snoozeMinutes = 9;
+String alarmSound    = "";      // "" = built-in beep
+int    alarmVolume   = VOLUME_DEFAULT;   // % - preview and alarm
+
+bool snoozeActive = false;
+unsigned long snoozeUntil = 0;
+int  lastAlarmKey = -1;         // stops it firing twice in the same minute
+
+bool alarmThrobbing = false;
+unsigned long alarmThrobStart = 0;
+int  alarmSavedBrightness = 100;
+
+lv_obj_t *alarmPrevScreen = nullptr;    // where to return after Cancel / Snooze
+ScreenID  alarmPrevId = SCREEN_HOME;
+
+void loadAlarm()
+{
+    prefs.begin("alarm", true);
+    alarmEnabled  = prefs.getBool("on", false);
+    alarmHour     = prefs.getInt("h", 7);
+    alarmMinute   = prefs.getInt("m", 0);
+    snoozeMinutes = prefs.getInt("snz", 9);
+    alarmSound    = prefs.getString("snd", "");
+    alarmVolume   = constrain(prefs.getInt("vol", VOLUME_DEFAULT), VOLUME_MIN, 100);
+    prefs.end();
+
+    audioGain = alarmVolume / 100.0f;
+}
+
+void saveAlarm()
+{
+    prefs.begin("alarm", false);
+    prefs.putBool("on", alarmEnabled);
+    prefs.putInt("h", alarmHour);
+    prefs.putInt("m", alarmMinute);
+    prefs.putInt("snz", snoozeMinutes);
+    prefs.putString("snd", alarmSound);
+    prefs.putInt("vol", alarmVolume);
+    prefs.end();
+}
+
+String fileBaseName(const String &path)
+{
+    int slash = path.lastIndexOf('/');
+    return slash >= 0 ? path.substring(slash + 1) : path;
+}
+
+String format12h(int hour24, int minute)
+{
+    int h = hour24 % 12;
+    if (h == 0)
+        h = 12;
+
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%d:%02d %s", h, minute, hour24 >= 12 ? "PM" : "AM");
+    return String(buf);
+}
+
+// ---------------- Wake Up! screen ----------------
+
+lv_obj_t *wakeTimeLabel = nullptr;
+lv_obj_t *wakeSnoozeLbl = nullptr;
+
+void stopAlarm(bool snooze);
+
+void createWakeScreen()
+{
+    wakeScreen = lv_obj_create(NULL);
+
+    lv_obj_set_style_bg_color(wakeScreen, lv_color_hex(0x1a1a24), 0);
+    lv_obj_remove_flag(wakeScreen, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(wakeScreen);
+    lv_label_set_text(title, "Wake Up!");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(title, lv_color_white(), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 70);
+
+    wakeTimeLabel = lv_label_create(wakeScreen);
+    lv_obj_set_style_text_font(wakeTimeLabel, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(wakeTimeLabel, lv_color_hex(0xa0a0a0), 0);
+    lv_obj_align(wakeTimeLabel, LV_ALIGN_TOP_MID, 0, 145);
+
+    // big Snooze button
+    lv_obj_t *snoozeBtn = lv_button_create(wakeScreen);
+    lv_obj_set_size(snoozeBtn, 240, 90);
+    lv_obj_align(snoozeBtn, LV_ALIGN_TOP_MID, 0, 215);
+    lv_obj_add_event_cb(snoozeBtn, [](lv_event_t *e) { stopAlarm(true); },
+                        LV_EVENT_CLICKED, NULL);
+
+    wakeSnoozeLbl = lv_label_create(snoozeBtn);
+    lv_obj_set_style_text_font(wakeSnoozeLbl, &lv_font_montserrat_28, 0);
+    lv_obj_center(wakeSnoozeLbl);
+
+    // red Cancel button
+    lv_obj_t *cancelBtn = lv_button_create(wakeScreen);
+    lv_obj_set_size(cancelBtn, 240, 70);
+    lv_obj_align(cancelBtn, LV_ALIGN_TOP_MID, 0, 335);
+    lv_obj_set_style_bg_color(cancelBtn, lv_palette_main(LV_PALETTE_RED), 0);
+    lv_obj_add_event_cb(cancelBtn, [](lv_event_t *e) { stopAlarm(false); },
+                        LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *cancelLbl = lv_label_create(cancelBtn);
+    lv_label_set_text(cancelLbl, "Cancel");
+    lv_obj_set_style_text_font(cancelLbl, &lv_font_montserrat_28, 0);
+    lv_obj_center(cancelLbl);
+
+    lv_obj_add_event_cb(
+        wakeScreen,
+        [](lv_event_t *e)
+        {
+            wakeScreen = nullptr;
+            wakeTimeLabel = nullptr;
+            wakeSnoozeLbl = nullptr;
+        },
+        LV_EVENT_DELETE,
+        NULL);
+}
+
+void updateWakeTime()
+{
+    if (!wakeTimeLabel)
+        return;
+
+    struct tm t;
+
+    if (getLocalTime(&t, 0))
+        lv_label_set_text(wakeTimeLabel, format12h(t.tm_hour, t.tm_min).c_str());
+    else
+        lv_label_set_text(wakeTimeLabel, "");
+}
+
+void updateAlarmStatus();
+
+void triggerAlarm()
+{
+    if (!wakeScreen)
+        createWakeScreen();
+
+    Serial.println("ALARM!");
+
+    alarmRinging = true;
+    snoozeActive = false;
+
+    // nothing else should take over the screen while it rings
+    weatherSwitchPending = false;
+    pictureDrawPending = false;
+
+    alarmPrevScreen = lv_screen_active();
+    alarmPrevId = currentScreen;
+
+    if (alarmPrevScreen == wakeScreen || !alarmPrevScreen)
+    {
+        alarmPrevScreen = homeScreen;
+        alarmPrevId = SCREEN_HOME;
+    }
+
+    lv_label_set_text_fmt(wakeSnoozeLbl, "Snooze %d min", snoozeMinutes);
+    updateWakeTime();
+
+    currentScreen = SCREEN_WAKEUP;
+    lv_screen_load(wakeScreen);
+
+    // throb the backlight 2% <-> 80% until the screen is touched
+    alarmSavedBrightness = brightnessPercent;
+    alarmInputReceived = false;
+    alarmThrobbing = true;
+    alarmThrobStart = millis();
+
+    audioPlay(alarmSound, true);            // repeat until Cancel / Snooze
+}
+
+void stopAlarm(bool snooze)
+{
+    audioStop();
+
+    alarmThrobbing = false;
+    alarmRinging = false;
+
+    if (snooze)
+    {
+        snoozeActive = true;
+        snoozeUntil = millis() + (unsigned long)snoozeMinutes * 60000UL;
+        Serial.printf("Snoozing %d min\n", snoozeMinutes);
+    }
+    else
+    {
+        snoozeActive = false;               // Cancel ends the whole cycle
+    }
+
+    // back to the brightness from before the alarm
+    showBrightness(alarmSavedBrightness);
+    autoDimPhase = -1;                      // Auto Dim (if on) re-applies itself
+
+    // back to whatever screen was showing; the Wake Up! screen is deleted
+    lv_obj_t *prev = alarmPrevScreen ? alarmPrevScreen : homeScreen;
+
+    currentScreen = alarmPrevId;
+    lv_screen_load_anim(prev, LV_SCR_LOAD_ANIM_NONE, 0, 0, true);
+
+    if (alarmPrevId == SCREEN_PICTURES)
+        requestPictureDraw();               // the photo is drawn outside LVGL
+
+    updateAlarmStatus();
+}
+
+// Weather screen indicator:
+//   alarm on   -> bell + time, e.g. "6:30 AM"
+//   snoozing   -> bell + "zzz 6:39" (time it rings again)
+//   alarm off  -> red bell + "Off"
+void updateAlarmIndicator()
+{
+    if (!alarmIndicator)
+        return;
+
+    static String lastText;
+    String text;
+
+    if (snoozeActive)
+    {
+        String when = "";
+        struct tm t;
+
+        if (getLocalTime(&t, 0))
+        {
+            long left = max(0L, (long)(snoozeUntil - millis()) / 1000);
+            long mins = t.tm_hour * 60 + t.tm_min + (left + t.tm_sec + 59) / 60;
+
+            int h = ((mins / 60) % 24) % 12;
+            char b[8];
+            snprintf(b, sizeof(b), " %d:%02d", h == 0 ? 12 : h, (int)(mins % 60));
+            when = b;           // short form keeps the corner tidy
+        }
+
+        text = LV_SYMBOL_BELL " zzz" + when;
+    }
+    else if (alarmEnabled)
+    {
+        text = LV_SYMBOL_BELL " " + format12h(alarmHour, alarmMinute);
+    }
+    else
+    {
+        // red bell when the alarm is off ("#RRGGBB text#" = colour that part)
+        text = "#ff3b30 " LV_SYMBOL_BELL "# Off";
+    }
+
+    if (text == lastText)
+        return;                 // only redraw when something changed
+
+    lastText = text;
+
+    lv_label_set_text(alarmIndicator, text.c_str());
+}
+
+// call from loop()
+void serviceAlarm()
+{
+    // ---- brightness throb while ringing, until any touch ----
+    if (alarmThrobbing)
+    {
+        if (alarmInputReceived)
+        {
+            alarmThrobbing = false;
+            setBacklight(80);               // steady and readable until Cancel / Snooze
+        }
+        else
+        {
+            float t = ((millis() - alarmThrobStart) % 3000) / 3000.0f;     // 3 s per cycle
+            float k = 0.5f - 0.5f * cosf(2.0f * PI * t);                  // 0 -> 1 -> 0
+
+            setBacklight(2 + (int)(78.0f * k + 0.5f));                    // 2% <-> 80%
+        }
+    }
+
+    static unsigned long last = 0;
+
+    if (millis() - last < 500)
+        return;
+
+    last = millis();
+
+    updateAlarmIndicator();             // bell on the Weather screen
+
+    if (alarmRinging)
+    {
+        updateWakeTime();
+        return;
+    }
+
+    if (currentScreen == SCREEN_ALARM)
+        updateAlarmStatus();                // keeps "snoozing, N min left" current
+
+    // ---- snooze over: ring again (repeats until Cancel) ----
+    if (snoozeActive && (long)(millis() - snoozeUntil) >= 0)
+    {
+        triggerAlarm();
+        return;
+    }
+
+    // ---- the set alarm time ----
+    if (!alarmEnabled)
+        return;
+
+    struct tm t;
+
+    if (!getLocalTime(&t, 0))
+        return;                             // clock not synced yet
+
+    int key = t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
+
+    if (t.tm_hour == alarmHour && t.tm_min == alarmMinute && key != lastAlarmKey)
+    {
+        lastAlarmKey = key;
+        triggerAlarm();
+    }
+}
+
+// =====================================================
+// SET ALARM SCREEN
+// =====================================================
+
+lv_obj_t *alarmHourRoller = nullptr;
+lv_obj_t *alarmMinRoller = nullptr;
+lv_obj_t *alarmAmPmRoller = nullptr;
+lv_obj_t *alarmSnoozeRoller = nullptr;
+lv_obj_t *alarmSwitch = nullptr;
+lv_obj_t *alarmSoundLabel = nullptr;
+lv_obj_t *alarmStatusLabel = nullptr;
+
+void updateAlarmStatus()
+{
+    if (alarmSoundLabel)
+    {
+        String snd = "Sound: " +
+                     (alarmSound.length() ? fileBaseName(alarmSound)
+                                          : String("Beep (built-in)"));
+
+        lv_label_set_text(alarmSoundLabel, snd.c_str());
+    }
+
+    if (!alarmStatusLabel)
+        return;
+
+    String st;
+
+    if (snoozeActive)
+    {
+        long left = (long)(snoozeUntil - millis()) / 1000;
+        if (left < 0)
+            left = 0;
+
+        st = "Snoozing - rings again in " + String(left / 60) + ":" +
+             (left % 60 < 10 ? "0" : "") + String(left % 60);
+    }
+    else if (alarmEnabled)
+    {
+        st = "Alarm set for " + format12h(alarmHour, alarmMinute);
+    }
+    else
+    {
+        st = "Alarm is off";
+    }
+
+    lv_label_set_text(alarmStatusLabel, st.c_str());
+}
+
+// rollers / switch changed -> store and save
+static void alarmSettingsChanged(lv_event_t *e)
+{
+    int h12 = lv_roller_get_selected(alarmHourRoller) + 1;         // 1-12
+    bool pm = lv_roller_get_selected(alarmAmPmRoller) == 1;
+
+    alarmHour     = (h12 % 12) + (pm ? 12 : 0);
+    alarmMinute   = lv_roller_get_selected(alarmMinRoller);
+    snoozeMinutes = lv_roller_get_selected(alarmSnoozeRoller) + 1;  // 1-30
+
+    bool wasOn = alarmEnabled;
+    alarmEnabled = lv_obj_has_state(alarmSwitch, LV_STATE_CHECKED);
+
+    if (wasOn && !alarmEnabled)
+        snoozeActive = false;               // turning it off also ends a snooze
+
+    lastAlarmKey = -1;                      // allow the new time to ring today
+    saveAlarm();
+    updateAlarmStatus();
+}
+
+static lv_obj_t *makeRoller(lv_obj_t *parent, const String &opts,
+                            lv_roller_mode_t mode, const lv_font_t *font)
+{
+    lv_obj_t *r = lv_roller_create(parent);
+
+    lv_roller_set_options(r, opts.c_str(), mode);
+    lv_roller_set_visible_row_count(r, 3);
+    lv_obj_set_style_text_font(r, font, 0);
+
+    // vertical drags spin the roller; they are not page swipes
+    lv_obj_remove_flag(r, LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+    lv_obj_add_event_cb(r, alarmSettingsChanged, LV_EVENT_VALUE_CHANGED, NULL);
+
+    return r;
+}
+
+void createSetAlarmScreen()
+{
+    alarmScreen = lv_obj_create(NULL);
+
+    lv_obj_set_style_bg_color(alarmScreen, lv_color_hex(0x2e2d37), 0);
+    lv_obj_remove_flag(alarmScreen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(alarmScreen, gestureEvent, LV_EVENT_GESTURE, NULL);
+
+    // ---------- title ----------
+    lv_obj_t *title = lv_label_create(alarmScreen);
+    lv_label_set_text(title, "Set Alarm");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(title, lv_color_white(), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 10);
+
+    // ---------- on / off ----------
+    lv_obj_t *onLbl = lv_label_create(alarmScreen);
+    lv_label_set_text(onLbl, "Alarm");
+    lv_obj_set_style_text_color(onLbl, lv_color_white(), 0);
+    lv_obj_align(onLbl, LV_ALIGN_TOP_LEFT, 25, 62);
+
+    alarmSwitch = lv_switch_create(alarmScreen);
+    lv_obj_align(alarmSwitch, LV_ALIGN_TOP_RIGHT, -25, 55);
+    lv_obj_add_event_cb(alarmSwitch, alarmSettingsChanged, LV_EVENT_VALUE_CHANGED, NULL);
+
+    // ---------- time: hour | minute | AM/PM ----------
+    String hours, mins, snz;
+
+    for (int i = 1; i <= 12; i++)
+        hours += String(i) + (i < 12 ? "\n" : "");
+
+    for (int i = 0; i < 60; i++)
+    {
+        char b[4];
+        snprintf(b, sizeof(b), "%02d", i);
+        mins += String(b) + (i < 59 ? "\n" : "");
+    }
+
+    for (int i = 1; i <= 30; i++)
+        snz += String(i) + " min" + (i < 30 ? "\n" : "");
+
+    alarmHourRoller = makeRoller(alarmScreen, hours, LV_ROLLER_MODE_INFINITE,
+                                 &lv_font_montserrat_28);
+    lv_obj_set_width(alarmHourRoller, 80);
+    lv_obj_align(alarmHourRoller, LV_ALIGN_TOP_LEFT, 25, 100);
+
+    alarmMinRoller = makeRoller(alarmScreen, mins, LV_ROLLER_MODE_INFINITE,
+                                &lv_font_montserrat_28);
+    lv_obj_set_width(alarmMinRoller, 80);
+    lv_obj_align(alarmMinRoller, LV_ALIGN_TOP_LEFT, 120, 100);
+
+    alarmAmPmRoller = makeRoller(alarmScreen, "AM\nPM", LV_ROLLER_MODE_NORMAL,
+                                 &lv_font_montserrat_28);
+    lv_obj_set_width(alarmAmPmRoller, 85);
+    lv_obj_align(alarmAmPmRoller, LV_ALIGN_TOP_LEFT, 215, 100);
+
+    // ---------- snooze length ----------
+    lv_obj_t *snzLbl = lv_label_create(alarmScreen);
+    lv_label_set_text(snzLbl, "Snooze for");
+    lv_obj_set_style_text_color(snzLbl, lv_color_white(), 0);
+    lv_obj_align(snzLbl, LV_ALIGN_TOP_LEFT, 25, 282);
+
+    alarmSnoozeRoller = makeRoller(alarmScreen, snz, LV_ROLLER_MODE_NORMAL,
+                                   &lv_font_montserrat_14);
+    lv_obj_set_width(alarmSnoozeRoller, 120);
+    lv_obj_align(alarmSnoozeRoller, LV_ALIGN_TOP_RIGHT, -25, 250);
+
+    // ---------- sound + status ----------
+    alarmSoundLabel = lv_label_create(alarmScreen);
+    lv_obj_set_width(alarmSoundLabel, 290);
+    lv_label_set_long_mode(alarmSoundLabel, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(alarmSoundLabel, lv_color_hex(0xa0a0a0), 0);
+    lv_obj_align(alarmSoundLabel, LV_ALIGN_TOP_LEFT, 25, 345);
+
+    alarmStatusLabel = lv_label_create(alarmScreen);
+    lv_obj_set_style_text_color(alarmStatusLabel, lv_color_white(), 0);
+    lv_obj_align(alarmStatusLabel, LV_ALIGN_TOP_LEFT, 25, 370);
+
+    // ---------- Sounds | Back ----------
+    lv_obj_t *soundsBtn = lv_button_create(alarmScreen);
+    lv_obj_set_size(soundsBtn, 130, 46);
+    lv_obj_align(soundsBtn, LV_ALIGN_BOTTOM_LEFT, 20, -14);
+    lv_obj_add_event_cb(soundsBtn, [](lv_event_t *e) { goToSounds(); },
+                        LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *soundsLbl = lv_label_create(soundsBtn);
+    lv_label_set_text(soundsLbl, LV_SYMBOL_AUDIO "  Sounds");
+    lv_obj_center(soundsLbl);
+
+    lv_obj_t *backBtn = lv_button_create(alarmScreen);
+    lv_obj_set_size(backBtn, 130, 46);
+    lv_obj_align(backBtn, LV_ALIGN_BOTTOM_RIGHT, -20, -14);
+    lv_obj_add_event_cb(backBtn, [](lv_event_t *e) { leaveSetAlarm(); },
+                        LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *backLbl = lv_label_create(backBtn);
+    lv_label_set_text(backLbl, LV_SYMBOL_OK "  Set");      // saves are automatic; returns to where you came from
+    lv_obj_center(backLbl);
+}
+
+// put the saved settings onto the controls
+void showAlarmSettings()
+{
+    int h12 = alarmHour % 12;
+    if (h12 == 0)
+        h12 = 12;
+
+    lv_roller_set_selected(alarmHourRoller, h12 - 1, LV_ANIM_OFF);
+    lv_roller_set_selected(alarmMinRoller, alarmMinute, LV_ANIM_OFF);
+    lv_roller_set_selected(alarmAmPmRoller, alarmHour >= 12 ? 1 : 0, LV_ANIM_OFF);
+    lv_roller_set_selected(alarmSnoozeRoller, constrain(snoozeMinutes, 1, 30) - 1, LV_ANIM_OFF);
+
+    if (alarmEnabled)
+        lv_obj_add_state(alarmSwitch, LV_STATE_CHECKED);
+    else
+        lv_obj_remove_state(alarmSwitch, LV_STATE_CHECKED);
+
+    updateAlarmStatus();
+}
+
+bool alarmOpenedFromWeather = false;
+
+void goToSetAlarm()
+{
+    if (!alarmScreen)
+        createSetAlarmScreen();
+
+    alarmOpenedFromWeather = (currentScreen == SCREEN_WEATHER);
+
+    currentScreen = SCREEN_ALARM;
+
+    showAlarmSettings();
+
+    lv_screen_load_anim(
+        alarmScreen,
+        LV_SCR_LOAD_ANIM_OVER_LEFT,
+        250,
+        0,
+        false);
+}
+
+// =====================================================
+// SOUNDS SCREEN (pick the alarm sound; tap = preview)
+// =====================================================
+
+lv_obj_t *soundsList = nullptr;
+lv_obj_t *soundsStatus = nullptr;
+
+void setSoundsStatus(const String &msg)
+{
+    if (soundsStatus)
+        lv_label_set_text(soundsStatus, msg.c_str());
+}
+
+void soundClicked(lv_event_t *e);
+
+void refreshSoundsList()
+{
+    if (!soundsList)
+        return;
+
+    lv_obj_clean(soundsList);
+
+    // built-in beep is always available (index -1)
+    String beep = "Beep (built-in)";
+    if (alarmSound.length() == 0)
+        beep += "  " LV_SYMBOL_OK;
+
+    lv_obj_t *b = lv_list_add_button(soundsList, LV_SYMBOL_BELL, beep.c_str());
+    lv_obj_set_user_data(b, (void *)(intptr_t)-1);
+    lv_obj_add_event_cb(b, soundClicked, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+
+    for (size_t i = 0; i < soundFiles.size(); i++)
+    {
+        String text = fileBaseName(soundFiles[i]);
+
+        if (soundFiles[i] == alarmSound)
+            text += "  " LV_SYMBOL_OK;
+
+        lv_obj_t *btn = lv_list_add_button(soundsList, LV_SYMBOL_AUDIO, text.c_str());
+        lv_obj_set_user_data(btn, (void *)(intptr_t)i);
+        lv_obj_add_event_cb(btn, soundClicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+}
+
+// move the ✓ to the selected sound without rebuilding the list,
+// so the list stays scrolled where it is
+void updateSoundMarks()
+{
+    if (!soundsList)
+        return;
+
+    uint32_t n = lv_obj_get_child_count(soundsList);
+
+    for (uint32_t c = 0; c < n; c++)
+    {
+        lv_obj_t *btn = lv_obj_get_child(soundsList, c);
+        int idx = (int)(intptr_t)lv_obj_get_user_data(btn);
+
+        String text;
+        bool selected;
+
+        if (idx < 0)
+        {
+            text = "Beep (built-in)";
+            selected = (alarmSound.length() == 0);
+        }
+        else if (idx < (int)soundFiles.size())
+        {
+            text = fileBaseName(soundFiles[idx]);
+            selected = (soundFiles[idx] == alarmSound);
+        }
+        else
+        {
+            continue;
+        }
+
+        if (selected)
+            text += "  " LV_SYMBOL_OK;
+
+        // the row's text label is its last child (after the icon)
+        lv_obj_t *lbl = lv_obj_get_child(btn, -1);
+
+        if (lbl)
+            lv_label_set_text(lbl, text.c_str());
+    }
+}
+
+// select a sound and play it straight away
+void soundClicked(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+
+    if (i < 0)
+        alarmSound = "";
+    else if (i < (int)soundFiles.size())
+        alarmSound = soundFiles[i];
+    else
+        return;
+
+    saveAlarm();
+    updateSoundMarks();                     // list keeps its scroll position
+
+    audioPlay(alarmSound, false);           // preview once
+
+    setSoundsStatus("Selected: " +
+                    (alarmSound.length() ? fileBaseName(alarmSound)
+                                         : String("Beep (built-in)")));
+}
+
+void createSoundsScreen()
+{
+    soundsScreen = lv_obj_create(NULL);
+
+    lv_obj_set_style_bg_color(soundsScreen, lv_color_hex(0x2e2d37), 0);
+    lv_obj_remove_flag(soundsScreen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(soundsScreen, gestureEvent, LV_EVENT_GESTURE, NULL);
+
+    lv_obj_t *title = lv_label_create(soundsScreen);
+    lv_label_set_text(title, "Sounds");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(title, lv_color_white(), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 10);
+
+    soundsStatus = lv_label_create(soundsScreen);
+    lv_obj_set_width(soundsStatus, 300);
+    lv_label_set_long_mode(soundsStatus, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(soundsStatus, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(soundsStatus, lv_color_hex(0xa0a0a0), 0);
+    lv_obj_align(soundsStatus, LV_ALIGN_TOP_MID, 0, 50);
+
+    soundsList = lv_list_create(soundsScreen);
+    lv_obj_set_size(soundsList, 300, 262);
+    lv_obj_align(soundsList, LV_ALIGN_TOP_MID, 0, 78);
+
+    // ---------- volume (preview AND alarm) ----------
+    static lv_obj_t *volLabel;
+
+    volLabel = lv_label_create(soundsScreen);
+    lv_obj_set_style_text_color(volLabel, lv_color_white(), 0);
+    lv_label_set_text_fmt(volLabel, LV_SYMBOL_VOLUME_MAX "  Volume  %d%%", alarmVolume);
+    lv_obj_align(volLabel, LV_ALIGN_TOP_MID, 0, 348);
+
+    lv_obj_t *volSlider = lv_slider_create(soundsScreen);
+    lv_obj_set_width(volSlider, 240);
+    lv_slider_set_range(volSlider, VOLUME_MIN, 100);
+    lv_slider_set_value(volSlider, alarmVolume, LV_ANIM_OFF);
+    lv_obj_align(volSlider, LV_ALIGN_TOP_MID, 0, 378);
+    lv_obj_set_ext_click_area(volSlider, 15);
+    lv_obj_remove_flag(volSlider, LV_OBJ_FLAG_GESTURE_BUBBLE);   // not a page swipe
+
+    // live: changes the volume of whatever is playing right now
+    lv_obj_add_event_cb(
+        volSlider,
+        [](lv_event_t *e)
+        {
+            lv_obj_t *sl = (lv_obj_t *)lv_event_get_target(e);
+
+            alarmVolume = lv_slider_get_value(sl);
+            audioGain = alarmVolume / 100.0f;
+
+            lv_label_set_text_fmt(volLabel, LV_SYMBOL_VOLUME_MAX "  Volume  %d%%",
+                                  alarmVolume);
+        },
+        LV_EVENT_VALUE_CHANGED,
+        NULL);
+
+    // on release: save, and play the chosen sound so you can hear the level
+    lv_obj_add_event_cb(
+        volSlider,
+        [](lv_event_t *e)
+        {
+            saveAlarm();
+            audioPlay(alarmSound, false);
+        },
+        LV_EVENT_RELEASED,
+        NULL);
+
+    // ---------- Stop | Back ----------
+    lv_obj_t *stopBtn = lv_button_create(soundsScreen);
+    lv_obj_set_size(stopBtn, 130, 46);
+    lv_obj_align(stopBtn, LV_ALIGN_BOTTOM_LEFT, 20, -14);
+    lv_obj_add_event_cb(stopBtn, [](lv_event_t *e) { audioStop(); },
+                        LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *stopLbl = lv_label_create(stopBtn);
+    lv_label_set_text(stopLbl, LV_SYMBOL_STOP "  Stop");
+    lv_obj_center(stopLbl);
+
+    lv_obj_t *backBtn = lv_button_create(soundsScreen);
+    lv_obj_set_size(backBtn, 130, 46);
+    lv_obj_align(backBtn, LV_ALIGN_BOTTOM_RIGHT, -20, -14);
+    lv_obj_add_event_cb(backBtn, [](lv_event_t *e) { goBackToSetAlarm(); },
+                        LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *backLbl = lv_label_create(backBtn);
+    lv_label_set_text(backLbl, LV_SYMBOL_OK "  Select");   // keeps the chosen sound; returns to Set Alarm
+    lv_obj_center(backLbl);
+
+    lv_obj_add_event_cb(
+        soundsScreen,
+        [](lv_event_t *e)
+        {
+            soundsScreen = nullptr;
+            soundsList = nullptr;
+            soundsStatus = nullptr;
+        },
+        LV_EVENT_DELETE,
+        NULL);
+}
+
+void goToSounds()
+{
+    scanSounds();
+
+    if (!soundsScreen)
+        createSoundsScreen();
+
+    currentScreen = SCREEN_SOUNDS;
+
+    refreshSoundsList();
+
+    if (!sdReady)
+        setSoundsStatus("No TF card found - built-in beep only");
+    else if (soundFiles.empty())
+        setSoundsStatus("No .wav or .mp3 files on the card");
+    else
+        setSoundsStatus("Tap a sound to choose and hear it");
+
+    lv_screen_load_anim(
+        soundsScreen,
+        LV_SCR_LOAD_ANIM_OVER_LEFT,
+        250,
+        0,
+        false);
+}
+
+// "Set" button / swipe right: back to wherever Set Alarm was opened from
+void leaveSetAlarm()
+{
+    if (alarmOpenedFromWeather)
+        goBackToWeather();
+    else
+        goToHome();
+}
+
+void goBackToSetAlarm()
+{
+    audioStop();                            // stop any preview
+
+    if (!alarmScreen)
+        createSetAlarmScreen();
+
+    currentScreen = SCREEN_ALARM;
+
+    showAlarmSettings();
+
+    lv_screen_load_anim(
+        alarmScreen,
+        LV_SCR_LOAD_ANIM_OVER_RIGHT,
+        250,
+        0,
+        true);          // delete the Sounds screen after the slide
+}
+
+// =====================================================
 // SD INIT
 // =====================================================
 
 void initSD()
 {
+    sdMutex = xSemaphoreCreateMutex();
+
     sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
 
     // drop to 4000000 if your card is flaky
@@ -5741,6 +7021,11 @@ void setup()
     touch.begin();
 
     initSD();
+
+    loadAlarm();                // alarm time, snooze, sound (from flash)
+
+    // audio player runs on core 0 so the UI (core 1) stays smooth
+    xTaskCreatePinnedToCore(audioTask, "audio", 12288, NULL, 2, NULL, 0);
 
     lv_init();
 
@@ -5949,6 +7234,9 @@ void loop()
 
     // Auto Dim: adjust brightness at sunrise / sunset
     checkAutoDim();
+
+    // alarm: time check, snooze, Wake Up! brightness throb
+    serviceAlarm();
 
     // memory report to Serial Monitor every 10 s
     reportMemory();
